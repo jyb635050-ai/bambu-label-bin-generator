@@ -230,7 +230,8 @@ Appearance inspection</textarea>
       <!-- ===== 名字挂件 ===== -->
       <div id="pane-key" style="display:none">
         <fieldset><legend>名字</legend>
-          <div class="row"><label>文字</label><input type="text" id="k_text" value="Jeff"></div>
+          <div class="row"><label style="width:auto">名字（一行一个）</label></div>
+          <textarea id="k_text" rows="2" placeholder="Jeff">Jeff</textarea>
           <div class="row"><label>字体</label><select id="k_font"></select></div>
           <div class="btns"><button class="mini" id="k_upload">上传 .ttf / .otf …</button></div>
           <p class="hint">手写连笔体（Pacifico）字母天然相连，最适合做挂件。用不连笔的字体要靠描边或底部连接条串起来。</p>
@@ -257,6 +258,14 @@ Appearance inspection</textarea>
           <div class="row"><label>孔径</label><input type="number" id="k_ringHole" value="4" min="1" max="30" step="0.5"><span class="u">mm</span></div>
           <div class="row"><label>嵌入深度</label><input type="number" id="k_ringInset" value="3" min="0" max="30" step="0.5"><span class="u">mm</span></div>
           <div class="row"><label>位置</label><select id="k_side"><option value="left">左端</option><option value="right">右端</option></select></div>
+        </fieldset>
+
+        <fieldset><legend>批量排版 · 一次多打</legend>
+          <div class="row"><label>每个名字</label><input type="number" id="k_copies" value="1" min="1" max="200" step="1"><span class="u">份</span></div>
+          <div class="row"><label>排满打印板</label><input type="checkbox" id="k_fill" style="width:auto"><span class="hint" style="margin:0">名字轮流重复，能放多少放多少</span></div>
+          <div class="row"><label>排版区域</label><input type="number" id="k_area" value="220" min="40" max="250" step="5"><span class="u">mm</span></div>
+          <div class="row"><label>间距</label><input type="number" id="k_gap" value="4" min="1" max="30" step="0.5"><span class="u">mm</span></div>
+          <p class="hint">名字框里一行写一个名字，每个名字打「份数」个；勾「排满打印板」就忽略份数，按名字轮流把区域排满。排版区域是正方形边长（A1 打印板 256mm，留点边建议 ≤230）。所有挂件颜色、层厚都相同，导出成一个 3MF 一次打完。</p>
         </fieldset>
 
       </div>
@@ -1048,7 +1057,69 @@ function pieceCount(rings){
    第 1 层是底板: 并挂环(+连接颈)、可选底部连接条、挖挂孔。
    上层 = 自身外扩区域 ∩ 下一层区域, 保证不悬空也不压过挂孔;
    各层 z 区间首尾相接互不重叠 (同名牌的"字底贴板面"一样)。 */
+/* 批量: 每个不同的名字只建一次网格, 再按货架式排版复制到各个位置, 每层合成一个部件 */
 function buildKeychain(P){
+  var names=String(P.text).split(/\r?\n/).map(function(t){ return t.trim(); }).filter(Boolean);
+  if(names.length<=1 && !P.fill && (P.copies||1)<=1)
+    return buildOneKeychain(Object.assign({}, P, {text:names[0]||''}));
+  var warn=[], seenW={}, built=[], multi=names.length>1;
+  for(var i=0;i<names.length;i++){
+    var one=buildOneKeychain(Object.assign({}, P, {text:names[i]}));
+    var tag=multi? '「'+names[i]+'」' : '';
+    if(one.errors.length) return {parts:one.parts, warnings:warn, errors:one.errors.map(function(e){ return tag+e; }), info:{}, size:[0,0,0]};
+    one.warnings.forEach(function(w){ if(!seenW[tag+w]){ seenW[tag+w]=1; warn.push(tag+w); } });
+    built.push(one);
+  }
+  var A=P.area, gap=P.gap, items=[], placed=[], x=0, y=0, rowH=0, skipped=0;
+  if(P.fill){
+    // 排满: 一行一行放; 每次在放得下的名字里挑目前打得最少的 (长名字在行首也能轮到), 都放不下才换行
+    var rowMax=Math.max.apply(null, built.map(function(b){ return b.info.h; })), k=0, guard=0, cnt=built.map(function(){ return 0; });
+    while(y+rowMax<=A+1e-6 && guard++<2000){
+      var hit=-1;
+      for(var t=0;t<built.length;t++){
+        var c=(k+t)%built.length;
+        if(x+built[c].info.w<=A+1e-6 && (hit<0 || cnt[c]<cnt[hit])) hit=c;
+      }
+      if(hit<0){ if(x===0) break; x=0; y+=rowMax+gap; continue; }
+      placed.push({b:hit, x:x, y:y}); x+=built[hit].info.w+gap; cnt[hit]++; k=hit+1;
+    }
+    if(built.some(function(b){ return b.info.w>A+1e-6; })) warn.push('有名字比排版区域还宽，排不进去。可以加大排版区域或缩小字号。');
+  } else {
+    names.forEach(function(n,i){ for(var c=0;c<P.copies;c++) items.push(i); });
+    items.forEach(function(bi){
+      var b=built[bi].info;
+      if(b.w>A+1e-6){ skipped++; return; }
+      if(x>0 && x+b.w>A+1e-6){ x=0; y+=rowH+gap; rowH=0; }
+      if(y+b.h>A+1e-6){ skipped++; return; }
+      placed.push({b:bi, x:x, y:y}); x+=b.w+gap; rowH=Math.max(rowH,b.h);
+    });
+    if(skipped) warn.push('排版区域放不下，有 '+skipped+' 个没排上。可以加大排版区域、缩小字号或减少份数。');
+  }
+  if(!placed.length) return {parts:[{name:'tag',mesh:new Mesh(),slot:1,color:'#FFFFFF'}], warnings:warn,
+    errors:['排版区域 '+A+'mm 连一个挂件都放不下，请加大排版区域或缩小字号。'], info:{}, size:[0,0,0]};
+  // 每层一个部件: 把各名字该层的网格平移后拼进去 (互不相连的多个封闭壳, 仍然水密)
+  var bySlot={}, order=[], W=0, H=0, Z=0;
+  placed.forEach(function(pl){
+    var b=built[pl.b];
+    W=Math.max(W, pl.x+b.info.w); H=Math.max(H, pl.y+b.info.h); Z=Math.max(Z, b.info.z);
+    b.parts.forEach(function(pt){
+      var dst=bySlot[pt.slot];
+      if(!dst){ dst=bySlot[pt.slot]={name:pt.name, mesh:new Mesh(), slot:pt.slot, color:pt.color}; order.push(pt.slot); }
+      appendMesh(dst.mesh, pt.mesh, pl.x, pl.y);
+    });
+  });
+  order.sort(function(a,b){ return a-b; });
+  var pieces=0; built.forEach(function(b){ pieces=Math.max(pieces, b.info.pieces); });
+  return {parts:order.map(function(s){ return bySlot[s]; }), warnings:warn, errors:[],
+          info:{w:W, h:H, z:Z, layers:built[0].info.layers, pieces:pieces, count:placed.length, names:names.length},
+          size:[W,H,Z], slotColors:built[0].slotColors};
+}
+function appendMesh(dst, src, dx, dy){
+  var off=dst.nv();
+  for(var i=0;i<src.v.length;i+=3) dst.v.push(src.v[i]+dx, src.v[i+1]+dy, src.v[i+2]);
+  for(var j=0;j<src.t.length;j++) dst.t.push(src.t[j]+off);
+}
+function buildOneKeychain(P){
   var warn=[], err=[], info={};
   var empty=[{name:'tag', mesh:new Mesh(), slot:1, color:'#FFFFFF'}];
   function fail(m){ err.push(m); return {parts:empty,warnings:warn,errors:err,info:info,size:[0,0,0]}; }
@@ -1835,7 +1906,9 @@ function keyLayers(){
   return a;
 }
 function keyParams(){
-  return { text:$('k_text').value, size:num('k_size'), track:num('k_track'), slant:num('k_slant'),
+  return { text:$('k_text').value, copies:Math.max(1,Math.round(num('k_copies'))||1), fill:$('k_fill').checked,
+           area:num('k_area'), gap:num('k_gap'),
+           size:num('k_size'), track:num('k_track'), slant:num('k_slant'),
            bar:$('k_bar').checked, ringD:num('k_ringD'), ringHole:num('k_ringHole'),
            ringInset:num('k_ringInset'), side:$('k_side').value, layers:keyLayers(), font:UI.fontSel };
 }
@@ -1848,7 +1921,8 @@ function setParams(tab, o){
     bin:  {len:'b_len',wid:'b_wid',hgt:'b_hgt',wall:'b_wall',bot:'b_bot',radius:'b_rad',
            cols:'b_cols',rows:'b_rows',ballD:'b_ballD',ballClr:'b_ballClr',ballSeat:'b_ballSeat',ballDepth:'b_ballDepth',lblSize:'b_lblSize',lblEmb:'b_lblEmb',lblMode:'b_lblMode',lblBridge:'b_lblBridge',c1:'b_c1t',c2:'b_c2t',fname:'fname'},
     key:  {text:'k_text',size:'k_size',track:'k_track',slant:'k_slant',
-           ringD:'k_ringD',ringHole:'k_ringHole',ringInset:'k_ringInset',side:'k_side',fname:'fname'}
+           ringD:'k_ringD',ringHole:'k_ringHole',ringInset:'k_ringInset',side:'k_side',
+           copies:'k_copies',area:'k_area',gap:'k_gap',fname:'fname'}
   };
   var map = maps[tab];
   for(var k in o){
@@ -1980,7 +2054,7 @@ function rebuild(){
     html += '字形块 '+model.info.glyphGroups+' · 文字 '+model.info.textW.toFixed(1)+'×'+model.info.textH.toFixed(1)+'mm'+
             (model.info.scale<0.999? ' · 缩放 '+(model.info.scale*100).toFixed(0)+'%':'')+'<br>';
   if(tab==='key' && model.info.w!==undefined)
-    html += model.info.layers+' 层叠色 · 外形 '+model.info.w.toFixed(1)+'×'+model.info.h.toFixed(1)+'mm · 连通块 '+
+    html += (model.info.count? '批量 '+model.info.count+' 个（'+model.info.names+' 个名字） · ' : '')+model.info.layers+' 层叠色 · 外形 '+model.info.w.toFixed(1)+'×'+model.info.h.toFixed(1)+'mm · 连通块 '+
             (model.info.pieces===1? '<b>1 (一体)</b>' : '<b style="color:var(--warn)">'+model.info.pieces+'</b>')+'<br>';
   if(tab==='bin' && model.info.cells!==undefined)
     html += '格数 '+model.info.cells+' · 基本格净 '+model.info.cw.toFixed(1)+'×'+model.info.ch.toFixed(1)+'mm'+
@@ -2325,7 +2399,7 @@ function boot(){
   var ids=['p_style','p_bridge','p_len','p_wid','p_thk','p_rad','p_text','p_emb','p_size','p_lead','p_track','p_marg','p_align','p_fit',
            'b_len','b_wid','b_hgt','b_wall','b_bot','b_rad','b_cols','b_rows',
            'k_text','k_size','k_track','k_slant','k_bar',
-           'k_ringD','k_ringHole','k_ringInset','k_side'];
+           'k_ringD','k_ringHole','k_ringInset','k_side','k_copies','k_fill','k_area','k_gap'];
   for(var i=0;i<ids.length;i++){
     var el=$(ids[i]);
     el.addEventListener('input', scheduleRebuild);
@@ -2476,7 +2550,11 @@ var I18N_EXACT={
   '名字':'Name',
   '手写连笔体（Pacifico）字母天然相连，最适合做挂件。用不连笔的字体要靠描边或底部连接条串起来。':
     'Script fonts (Pacifico) connect letters naturally — best for keychains. Other fonts need the outline or the bottom bar to hold letters together.',
-  '倾斜':'Slant','叠色层 · 从下往上':'Color layers · bottom to top','乐高风 4 色':'LEGO-style 4 colors','3 色':'3 colors','单色':'1 color',
+  '倾斜':'Slant','名字（一行一个）':'Names (one per line)','批量排版 · 一次多打':'Batch layout · print many at once',
+  '每个名字':'Copies each','排满打印板':'Fill the plate','名字轮流重复，能放多少放多少':'Repeat names in turn, as many as fit',
+  '排版区域':'Layout area','间距':'Spacing',
+  '名字框里一行写一个名字，每个名字打「份数」个；勾「排满打印板」就忽略份数，按名字轮流把区域排满。排版区域是正方形边长（A1 打印板 256mm，留点边建议 ≤230）。所有挂件颜色、层厚都相同，导出成一个 3MF 一次打完。':
+    'Write one name per line; each name is printed “Copies each” times. With “Fill the plate” the copy count is ignored and names repeat in turn until the area is full. The layout area is the side of a square (the A1 plate is 256mm; ≤230 leaves a margin). All keychains share colors and layer heights and export as one 3MF printed in one go.','叠色层 · 从下往上':'Color layers · bottom to top','乐高风 4 色':'LEGO-style 4 colors','3 色':'3 colors','单色':'1 color',
   '槽 · 颜色':'Slot · color','外扩':'Offset','厚度':'Thickness','连接条':'Connector bar','底层加一条把字串起来':'Add a bar on the base to join letters',
   '每层 = 字形向外扩一圈，越往上越窄，露出一道道色边。外扩 0 就是字本身。第 1 层是底板（带挂环）；第 N 层走 N 号料槽，A1 + AMS lite 最多 4 色。':
     'Each layer = the letters grown outward; each higher layer is narrower, showing colored rims. Offset 0 = the letters themselves. Layer 1 is the base (with ring); layer N uses slot N. A1 + AMS lite: up to 4 colors.',
@@ -2549,6 +2627,10 @@ var I18N_RULES=[
   [/圆孔 ⌀([\d.]+) mm（格子 ([\d.]+)×([\d.]+)）/g,'Round pocket ⌀$1 mm (cell $2×$3)'],
   [/内腔 /g,'Inner '],[/均分 (\d+)\/(\d+)/g,'Split $1/$2'],[/(\d+)×(\d+) 合并/g,'$1×$2 merged'],
   [/启用第 (\d+) 层/g,'Enable layer $1'],
+  [/批量 (\d+) 个（(\d+) 个名字） · /g,'Batch of $1 ($2 names) · '],
+  [/有名字比排版区域还宽，排不进去。可以加大排版区域或缩小字号。/g,'A name is wider than the layout area and can’t be placed. Enlarge the area or reduce the font size.'],
+  [/排版区域放不下，有 (\d+) 个没排上。可以加大排版区域、缩小字号或减少份数。/g,'$1 didn’t fit in the layout area. Enlarge the area, reduce the font size or lower the copies.'],
+  [/排版区域 ([\d.]+)mm 连一个挂件都放不下，请加大排版区域或缩小字号。/g,'Not even one keychain fits in a $1mm layout area. Enlarge the area or reduce the font size.'],
   [/(\d+) 格异形合并/g,'$1 cells merged'],[/异形合并 (\d+) 格（整体一个内腔）/g,'Custom merge of $1 cells (one cavity)'],[/^上传: /,'Uploaded: '],
   // 弹窗
   [/^已保存 (.*?)\.3mf\.zip[\s\S]*$/,'Saved $1.3mf.zip\n\n⚠ Don’t double-click this .zip — a Mac will unzip it into a folder.\nRight-click → Rename, delete the trailing .zip (choose “Use .3mf” when asked), then double-click to slice.\n\nIf Safari unzipped it automatically: Safari Settings → General → uncheck “Open ‘safe’ files after downloading”.\nTo skip renaming, export from the local label-bin-generator.html, which saves a .3mf directly.'],
@@ -2561,6 +2643,8 @@ function trText(s){
   if(!CJK.test(s)) return s;
   var m=/^(\s*(?:[✕!] )?)([\s\S]*?)(\s*)$/.exec(s);   // 提示条前面带 ✕ / !
   if(I18N_EXACT.hasOwnProperty(m[2])) return m[1]+I18N_EXACT[m[2]]+m[3];
+  var tg=/^(「[^」]*」)([\s\S]*)$/.exec(m[2]);                              // 批量时提示前面带「名字」
+  if(tg && I18N_EXACT.hasOwnProperty(tg[2])) return m[1]+tg[1]+I18N_EXACT[tg[2]]+m[3];
   for(var i=0;i<I18N_RULES.length;i++) s=s.replace(I18N_RULES[i][0],I18N_RULES[i][1]);
   return s;
 }
