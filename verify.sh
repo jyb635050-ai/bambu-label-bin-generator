@@ -46,5 +46,6 @@ check J_bintext_inlay 150 100 40 '#3C7DD9;#FF8000'
 check K_plate_inlay 200 100 2 '#FF8000;#FFFFFF'
 check G_keychain_lego 84.172 26.328 3.6 '#D7261E;#FFC800;#141414;#FFFFFF'
 check N_keychain_batch 209.614 191.637 3.6 '#D7261E;#FFC800;#141414;#FFFFFF'
+check O_keychain_dragged 131.079 131.671 3.6 '#D7261E;#FFC800;#141414;#FFFFFF'
 echo "═════════════════════════════════════════════"
 if [ $PASS = 1 ]; then echo "✅ A/B/C 全部通过两道验收命令"; else echo "❌ 存在未通过项"; fi

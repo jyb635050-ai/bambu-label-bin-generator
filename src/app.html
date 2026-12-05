@@ -340,6 +340,8 @@ Appearance inspection</textarea>
           <div class="row"><label>排满打印板</label><input type="checkbox" id="k_fill" style="width:auto"><span class="hint" style="margin:0">名字轮流重复，能放多少放多少</span></div>
           <div class="row"><label>排版区域</label><input type="number" id="k_area" value="220" min="40" max="250" step="5"><span class="u">mm</span></div>
           <div class="row"><label>间距</label><input type="number" id="k_gap" value="4" min="1" max="30" step="0.5"><span class="u">mm</span></div>
+          <div class="btns"><button class="mini" id="k_relayout" title="清除手动拖动的位置">重新自动排版</button></div>
+          <p class="hint">在右边 3D 视图里按住挂件可以拖动摆放；按住空白处还是旋转视角。</p>
           <details class="help"><summary>说明</summary><p class="hint">名字框里一行写一个名字，每个名字打「份数」个；勾「排满打印板」就忽略份数，按名字轮流把区域排满。排版区域是正方形边长（A1 打印板 256mm，留点边建议 ≤230）。所有挂件颜色、层厚都相同，导出成一个 3MF 一次打完。</p></details>
         </fieldset>
 
@@ -1135,11 +1137,14 @@ function pieceCount(rings){
 /* 批量: 每个不同的名字只建一次网格, 再按货架式排版复制到各个位置, 每层合成一个部件 */
 function buildKeychain(P){
   var names=String(P.text).split(/\r?\n/).map(function(t){ return t.trim(); }).filter(Boolean);
-  if(names.length<=1 && !P.fill && (P.copies||1)<=1)
+  if(!names.length || (names.length<=1 && !P.fill && (P.copies||1)<=1))
     return buildOneKeychain(Object.assign({}, P, {text:names[0]||''}));
   var warn=[], seenW={}, built=[], multi=names.length>1;
+  // 拖动挂件时每帧都要重排: 单个名字的几何按参数缓存, 只重做平移拼接
+  var ck=JSON.stringify([P.size,P.track,P.slant,P.bar,P.ringD,P.ringHole,P.ringInset,P.side,P.layers]);
+  if(!KC_CACHE || KC_CACHE.key!==ck || KC_CACHE.font!==P.font) KC_CACHE={key:ck, font:P.font, map:{}};
   for(var i=0;i<names.length;i++){
-    var one=buildOneKeychain(Object.assign({}, P, {text:names[i]}));
+    var one=KC_CACHE.map[names[i]] || (KC_CACHE.map[names[i]]=buildOneKeychain(Object.assign({}, P, {text:names[i]})));
     var tag=multi? '「'+names[i]+'」' : '';
     if(one.errors.length) return {parts:one.parts, warnings:warn, errors:one.errors.map(function(e){ return tag+e; }), info:{}, size:[0,0,0]};
     one.warnings.forEach(function(w){ if(!seenW[tag+w]){ seenW[tag+w]=1; warn.push(tag+w); } });
@@ -1172,11 +1177,20 @@ function buildKeychain(P){
   }
   if(!placed.length) return {parts:[{name:'tag',mesh:new Mesh(),slot:1,color:'#FFFFFF'}], warnings:warn,
     errors:['排版区域 '+A+'mm 连一个挂件都放不下，请加大排版区域或缩小字号。'], info:{}, size:[0,0,0]};
+  // 手动拖过的挂件: 按序号用记下的位置 (可以拖出排版区域; 整体超出打印床由尺寸检查拦截)
+  var pos=P.pos||{}, moved=0;
+  placed.forEach(function(pl,i){
+    var q=pos[i]; if(!q) return;
+    pl.x=Math.max(-BED, Math.min(BED, q.x)); pl.y=Math.max(-BED, Math.min(BED, q.y)); moved++;
+  });
+  // 碰到了照样画出来 (拖动时看得见), 但记成错误 → 不能导出
+  var hits=keyOverlaps(placed, built), kerr=[];
+  if(hits.length) kerr.push('有 '+hits.length+' 对挂件叠在一起了，拖开一点（至少留 0.4mm），或点「重新自动排版」。');
   // 每层一个部件: 把各名字该层的网格平移后拼进去 (互不相连的多个封闭壳, 仍然水密)
-  var bySlot={}, order=[], W=0, H=0, Z=0;
+  var bySlot={}, order=[], W=-1e9, H=-1e9, X0=1e9, Y0=1e9, Z=0;
   placed.forEach(function(pl){
     var b=built[pl.b];
-    W=Math.max(W, pl.x+b.info.w); H=Math.max(H, pl.y+b.info.h); Z=Math.max(Z, b.info.z);
+    W=Math.max(W, pl.x+b.info.w); H=Math.max(H, pl.y+b.info.h); X0=Math.min(X0,pl.x); Y0=Math.min(Y0,pl.y); Z=Math.max(Z, b.info.z);
     b.parts.forEach(function(pt){
       var dst=bySlot[pt.slot];
       if(!dst){ dst=bySlot[pt.slot]={name:pt.name, mesh:new Mesh(), slot:pt.slot, color:pt.color}; order.push(pt.slot); }
@@ -1184,10 +1198,29 @@ function buildKeychain(P){
     });
   });
   order.sort(function(a,b){ return a-b; });
+  W-=X0; H-=Y0;
+  var fw=+W.toFixed(1), fh=+H.toFixed(1);
+  if(W>BED_HARD||H>BED_HARD) kerr.push('外形 '+fw+'×'+fh+'mm 超过打印床可用范围 '+BED_HARD+'mm，无法切片。');
+  else if(W>BED_WARN||H>BED_WARN) warn.push('外形 '+fw+'×'+fh+'mm 超过 '+BED_WARN+'mm 保守上限：贴近 A1 幅面边界，务必在 Bambu Studio 里确认摆放未压边。');
   var pieces=0; built.forEach(function(b){ pieces=Math.max(pieces, b.info.pieces); });
-  return {parts:order.map(function(s){ return bySlot[s]; }), warnings:warn, errors:[],
-          info:{w:W, h:H, z:Z, layers:built[0].info.layers, pieces:pieces, count:placed.length, names:names.length},
+  return {parts:order.map(function(s){ return bySlot[s]; }), warnings:warn, errors:kerr,
+          info:{w:W, h:H, z:Z, layers:built[0].info.layers, pieces:pieces, count:placed.length, names:names.length, moved:moved, area:A, overlap:hits.length,
+                items:placed.map(function(pl){ var b=built[pl.b].info; return {x:pl.x, y:pl.y, w:b.w, h:b.h}; })},
           size:[W,H,Z], slotColors:built[0].slotColors};
+}
+var KC_CACHE=null;
+/* 两两检查挂件底板轮廓是否相碰 (先比外框, 外框相交再用 Clipper 求真实交集); 返回相碰的序号对 */
+function keyOverlaps(placed, built){
+  var CLR=0.4, out=[];
+  function tr(rs,dx,dy){ return rs.map(function(q){ return q.map(function(p){ return [p[0]+dx,p[1]+dy]; }); }); }
+  for(var i=0;i<placed.length;i++) for(var j=i+1;j<placed.length;j++){
+    var a=placed[i], b=placed[j], ia=built[a.b].info, ib=built[b.b].info;
+    if(a.x+ia.w+CLR<=b.x || b.x+ib.w+CLR<=a.x || a.y+ia.h+CLR<=b.y || b.y+ib.h+CLR<=a.y) continue;
+    var x=clBool(tr(ia.outline,a.x,a.y), clOffset(tr(ib.outline,b.x,b.y),CLR), ClipperLib.ClipType.ctIntersection);
+    var ar=0; x.forEach(function(r){ for(var k=0,n=r.length;k<n;k++){ var p=r[k],q=r[(k+1)%n]; ar+=p[0]*q[1]-q[0]*p[1]; } });
+    if(Math.abs(ar)/2>0.01) out.push([i,j]);
+  }
+  return out;
 }
 function appendMesh(dst, src, dx, dy){
   var off=dst.nv();
@@ -1262,6 +1295,7 @@ function buildOneKeychain(P){
   var fb=polyBBox(base);
   function shift(rs){ return rs.map(function(q){ return q.map(function(p){ return [p[0]-fb.x0, p[1]-fb.y0]; }); }); }
   info.w=fb.x1-fb.x0; info.h=fb.y1-fb.y0; info.layers=L.length;
+  info.outline=shift(base);                       // 批量排版时拿来判断挂件之间有没有碰到
 
   var parts=[], z=0;
   for(var j=0;j<L.length;j++){
@@ -1815,6 +1849,7 @@ function bindOrbit(cv){
   var drag=null, lx=0, ly=0;
   cv.addEventListener('contextmenu',function(e){e.preventDefault();});
   cv.addEventListener('pointerdown',function(e){
+    if(V.onPick && V.onPick(e)) return;                     // 点中了可拖的挂件
     drag=(e.button===2||e.shiftKey)?'pan':'rot'; lx=e.clientX; ly=e.clientY;
     cv.setPointerCapture(e.pointerId);
   });
@@ -1868,7 +1903,7 @@ function showModel(model){
   }
   if(any){
     var ctr=all.getCenter(new THREE.Vector3());
-    V.group.position.set(-ctr.x,-ctr.y,-all.min.z);
+    if(!V.holdPos) V.group.position.set(-ctr.x,-ctr.y,-all.min.z);   // 拖动挂件时先不重新居中, 松手再居中
     if(!V.framed){
       var sz=all.getSize(new THREE.Vector3());
       V.sph.r=Math.max(90, Math.hypot(sz.x,sz.y)*1.55);
@@ -1985,7 +2020,7 @@ function keyParams(){
            area:num('k_area'), gap:num('k_gap'),
            size:num('k_size'), track:num('k_track'), slant:num('k_slant'),
            bar:$('k_bar').checked, ringD:num('k_ringD'), ringHole:num('k_ringHole'),
-           ringInset:num('k_ringInset'), side:$('k_side').value, layers:keyLayers(), font:UI.fontSel };
+           ringInset:num('k_ringInset'), side:$('k_side').value, layers:keyLayers(), font:UI.fontSel, pos:UI.keyPos||{} };
 }
 /* 供自动化/复跑: 直接写回 DOM 再走同一条链路 */
 function setParams(tab, o){
@@ -2129,7 +2164,7 @@ function rebuild(){
     html += '字形块 '+model.info.glyphGroups+' · 文字 '+model.info.textW.toFixed(1)+'×'+model.info.textH.toFixed(1)+'mm'+
             (model.info.scale<0.999? ' · 缩放 '+(model.info.scale*100).toFixed(0)+'%':'')+'<br>';
   if(tab==='key' && model.info.w!==undefined)
-    html += (model.info.count? '批量 '+model.info.count+' 个（'+model.info.names+' 个名字） · ' : '')+model.info.layers+' 层叠色 · 外形 '+model.info.w.toFixed(1)+'×'+model.info.h.toFixed(1)+'mm · 连通块 '+
+    html += (model.info.count? '批量 '+model.info.count+' 个（'+model.info.names+' 个名字'+(model.info.moved?'，手动摆放 '+model.info.moved+' 个':'')+'） · ' : '')+model.info.layers+' 层叠色 · 外形 '+model.info.w.toFixed(1)+'×'+model.info.h.toFixed(1)+'mm · 连通块 '+
             (model.info.pieces===1? '<b>1 (一体)</b>' : '<b style="color:var(--warn)">'+model.info.pieces+'</b>')+'<br>';
   if(tab==='bin' && model.info.cells!==undefined)
     html += '格数 '+model.info.cells+' · 基本格净 '+model.info.cw.toFixed(1)+'×'+model.info.ch.toFixed(1)+'mm'+
@@ -2447,6 +2482,66 @@ function doSplit(){
   if(UI.merges.length+UI.groups.length!==before){ drawGrid(); rebuild(); }
 }
 
+/* ===== 名字挂件: 在 3D 视图里按住挂件拖动 =====
+   射线先打到模型上 → 换算成排版坐标 → 找到是哪一个挂件; 拖动时沿水平面移动, 每帧只重做平移拼接。
+   松手时如果和别的挂件碰到 (或出了排版区域被夹回去后仍相碰), 退回原位。 */
+function initKeyDrag(){
+  var cv=$('cv'), ray=new THREE.Raycaster(), ndc=new THREE.Vector2(), D=null, raf=0;
+  function setRay(e){
+    var r=cv.getBoundingClientRect();
+    ndc.set((e.clientX-r.left)/r.width*2-1, -(e.clientY-r.top)/r.height*2+1);
+    ray.setFromCamera(ndc, V.camera);
+  }
+  function items(){ var m=UI.model; return (UI.tab==='key' && m && m.info && m.info.items && m.info.items.length)? m.info.items : null; }
+  function pick(e){
+    var it=items(); if(!it) return null;
+    setRay(e);
+    var hit=ray.intersectObjects(V.group.children,false)[0]; if(!hit) return null;
+    var gx=hit.point.x-V.group.position.x, gy=hit.point.y-V.group.position.y, best=-1, bd=1e9;
+    for(var i=0;i<it.length;i++){
+      var q=it[i], dx=Math.max(q.x-gx,0,gx-q.x-q.w), dy=Math.max(q.y-gy,0,gy-q.y-q.h), d=dx+dy;
+      if(d<bd){ bd=d; best=i; }
+    }
+    return best<0? null : {i:best, z:hit.point.z, gx:gx, gy:gy};
+  }
+  function planePt(e, z){
+    setRay(e);
+    var o=ray.ray.origin, d=ray.ray.direction; if(Math.abs(d.z)<1e-6) return null;
+    var t=(z-o.z)/d.z; if(t<0) return null;
+    return {x:o.x+d.x*t-V.group.position.x, y:o.y+d.y*t-V.group.position.y};
+  }
+  V.onPick=function(e){
+    if(e.button!==0 || e.shiftKey) return false;
+    var h=pick(e); if(!h) return false;
+    var q=items()[h.i];
+    UI.keyPos=UI.keyPos||{};
+    D={i:h.i, z:h.z, ox:h.gx-q.x, oy:h.gy-q.y, start:UI.keyPos[h.i]? {x:UI.keyPos[h.i].x,y:UI.keyPos[h.i].y} : null, sx:q.x, sy:q.y, moved:false};
+    cv.setPointerCapture(e.pointerId); cv.style.cursor='grabbing'; V.holdPos=true;
+    return true;
+  };
+  cv.addEventListener('pointermove',function(e){
+    if(!D){ if(!e.buttons) cv.style.cursor = (items() && pick(e))? 'grab' : ''; return; }
+    var p=planePt(e, D.z); if(!p) return;
+    var nx=p.x-D.ox, ny=p.y-D.oy;
+    if(!D.moved && Math.hypot(nx-D.sx, ny-D.sy)<0.3) return;
+    D.moved=true; UI.keyPos[D.i]={x:+nx.toFixed(2), y:+ny.toFixed(2)};
+    if(!raf) raf=requestAnimationFrame(function(){ raf=0; rebuild(); });
+  });
+  function end(e){
+    if(!D) return;
+    try{ cv.releasePointerCapture(e.pointerId); }catch(_){}
+    if(raf){ cancelAnimationFrame(raf); raf=0; }
+    var d=D; D=null; cv.style.cursor=''; V.holdPos=false;
+    if(!d.moved){ rebuild(); return; }
+    rebuild();
+    if(UI.model && UI.model.info && UI.model.info.overlap){   // 叠在一起了 → 退回原位
+      if(d.start) UI.keyPos[d.i]=d.start; else delete UI.keyPos[d.i];
+      rebuild();
+    }
+    saveStateSoon();
+  }
+  cv.addEventListener('pointerup',end); cv.addEventListener('pointercancel',end);
+}
 /* ================================================ 事件绑定 & 启动 */
 function switchTab(t){
   UI.tab=t; UI.framed=false;
@@ -2455,8 +2550,18 @@ function switchTab(t){
   $('pane-plate').style.display = t==='plate'?'':'none';
   $('pane-bin').style.display   = t==='bin'?'':'none';
   $('pane-key').style.display   = t==='key'?'':'none';
-  var fn=$('fname').value, auto={plate:'nameplate',bin:'bin',key:'keychain'};
-  if(fn===''||fn==='nameplate'||fn==='bin'||fn==='keychain') $('fname').value=auto[t];
+  syncFname();
+}
+/* 文件名没被手动改过时自动跟着走: 名牌/收纳盒用默认名, 名字挂件用第一行名字 */
+function keyAutoName(){
+  var first=($('k_text').value.split(/\r?\n/).map(function(x){ return x.trim(); }).filter(Boolean)[0]||'');
+  return first.replace(/[\/\\:*?"<>|]/g,'_') || 'keychain';
+}
+function syncFname(){
+  var fn=$('fname').value;
+  if(!(fn===''||fn==='nameplate'||fn==='bin'||fn==='keychain'||fn===UI.autoFname)) return;
+  var v = UI.tab==='key' ? keyAutoName() : ({plate:'nameplate',bin:'bin'})[UI.tab];
+  $('fname').value=v; UI.autoFname=v;
 }
 function pairColor(pick, txt){
   $(pick).addEventListener('input',function(){ $(txt).value=$(pick).value.toUpperCase(); scheduleRebuild(); });
@@ -2540,7 +2645,15 @@ function boot(){
   $('export').addEventListener('click', doExport);
 
   $('resetAll').addEventListener('click', function(){ if(confirm('清空所有已保存的参数，回到默认？')) resetState(); });
+  $('k_text').addEventListener('input', syncFname);
+  // 名字/份数/区域/间距变了, 手动摆的位置就不对应了 → 清掉重新自动排
+  ['k_text','k_copies','k_fill','k_area','k_gap'].forEach(function(id){ $(id).addEventListener('input', function(){ UI.keyPos={}; }); });
+  $('k_relayout').addEventListener('click', function(){ UI.keyPos={}; scheduleRebuild(); });
+  initKeyDrag();
+  if($('fname').value===keyAutoName()) UI.autoFname=$('fname').value;
   loadState();
+  if($('fname').value===keyAutoName()) UI.autoFname=$('fname').value;
+  syncFname();
   drawGrid();
   rebuild();
   // 之后任何改动都自动存
@@ -2571,6 +2684,8 @@ function themeView(){
 /* ===== 中 / EN: 页面按中文写, 切到英文时逐个文本节点翻译 (含之后动态生成的提示),
    切回中文时原样还原。用户自己输入的内容 (文本框、格子标签) 不碰。 ===== */
 var I18N_EXACT={
+  '重新自动排版':'Re-run auto layout','清除手动拖动的位置':'Clear hand-placed positions',
+  '在右边 3D 视图里按住挂件可以拖动摆放；按住空白处还是旋转视角。':'Press and drag a keychain in the 3D view to move it; dragging empty space still rotates the view.',
   '名牌 & 收纳盒 参数化生成器 · Bambu 3MF':'Nameplate & Bin Generator · Bambu 3MF',
   '名牌 & 收纳盒生成器':'Nameplate & Bin Generator',
   '名牌':'Nameplate','收纳盒':'Storage bin','名字挂件':'Name keychain',
@@ -2700,7 +2815,9 @@ var I18N_RULES=[
   [/圆孔 ⌀([\d.]+) mm（格子 ([\d.]+)×([\d.]+)）/g,'Round pocket ⌀$1 mm (cell $2×$3)'],
   [/内腔 /g,'Inner '],[/均分 (\d+)\/(\d+)/g,'Split $1/$2'],[/(\d+)×(\d+) 合并/g,'$1×$2 merged'],
   [/启用第 (\d+) 层/g,'Enable layer $1'],
+  [/批量 (\d+) 个（(\d+) 个名字，手动摆放 (\d+) 个） · /g,'Batch of $1 ($2 names, $3 placed by hand) · '],
   [/批量 (\d+) 个（(\d+) 个名字） · /g,'Batch of $1 ($2 names) · '],
+  [/有 (\d+) 对挂件叠在一起了，拖开一点（至少留 0.4mm），或点「重新自动排版」。/g,'$1 pair(s) of keychains overlap. Drag them apart (at least 0.4mm) or click “Re-run auto layout”.'],
   [/有名字比排版区域还宽，排不进去。可以加大排版区域或缩小字号。/g,'A name is wider than the layout area and can’t be placed. Enlarge the area or reduce the font size.'],
   [/排版区域放不下，有 (\d+) 个没排上。可以加大排版区域、缩小字号或减少份数。/g,'$1 didn’t fit in the layout area. Enlarge the area, reduce the font size or lower the copies.'],
   [/排版区域 ([\d.]+)mm 连一个挂件都放不下，请加大排版区域或缩小字号。/g,'Not even one keychain fits in a $1mm layout area. Enlarge the area or reduce the font size.'],
@@ -2822,7 +2939,7 @@ function saveState(){
       v[el.id] = el.type==='checkbox' ? el.checked : el.value;
     });
     var fk=null; for(var k in UI.fonts) if(UI.fonts[k]===UI.fontSel && k[0]==='b') fk=k;
-    localStorage.setItem(STATE_KEY, JSON.stringify({v:v, tab:UI.tab, merges:UI.merges, groups:UI.groups||[], rounds:UI.rounds||[], labels:UI.labels||[], font:fk}));
+    localStorage.setItem(STATE_KEY, JSON.stringify({v:v, tab:UI.tab, merges:UI.merges, groups:UI.groups||[], rounds:UI.rounds||[], labels:UI.labels||[], keyPos:UI.keyPos||{}, font:fk}));
   }catch(e){}
 }
 function loadState(){
@@ -2833,7 +2950,7 @@ function loadState(){
     var el=document.getElementById(id); if(!el || id==='p_font' || id==='k_font' || id==='b_font') return;
     if(el.type==='checkbox') el.checked=!!st.v[id]; else el.value=st.v[id];
   });
-  UI.merges=st.merges||[]; UI.groups=st.groups||[]; UI.rounds=st.rounds||[]; UI.labels=st.labels||[];
+  UI.merges=st.merges||[]; UI.groups=st.groups||[]; UI.rounds=st.rounds||[]; UI.labels=st.labels||[]; UI.keyPos=st.keyPos||{};
   if(st.font) pickFont(st.font);
   if(typeof syncLayerRows==='function') syncLayerRows();
   if(st.tab) switchTab(st.tab);
