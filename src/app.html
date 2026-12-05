@@ -1177,7 +1177,12 @@ function buildKeychain(P){
   }
   if(!placed.length) return {parts:[{name:'tag',mesh:new Mesh(),slot:1,color:'#FFFFFF'}], warnings:warn,
     errors:['排版区域 '+A+'mm 连一个挂件都放不下，请加大排版区域或缩小字号。'], info:{}, size:[0,0,0]};
-  // 手动拖过的挂件: 按序号用记下的位置 (可以拖出排版区域; 整体超出打印床由尺寸检查拦截)
+  // 锚点 = 自动排版的中心, 对准打印板中心。只由自动排版决定, 拖动哪个挂件都不变 → 其它挂件不会跟着挪
+  var ax0=1e9, ay0=1e9, ax1=-1e9, ay1=-1e9;
+  placed.forEach(function(pl){ var b=built[pl.b].info;
+    ax0=Math.min(ax0,pl.x); ay0=Math.min(ay0,pl.y); ax1=Math.max(ax1,pl.x+b.w); ay1=Math.max(ay1,pl.y+b.h); });
+  var anchor=[(ax0+ax1)/2, (ay0+ay1)/2];
+  // 手动拖过的挂件: 按序号用记下的位置 (可以拖出排版区域; 出了打印板由下面的位置检查拦截)
   var pos=P.pos||{}, moved=0;
   placed.forEach(function(pl,i){
     var q=pos[i]; if(!q) return;
@@ -1185,6 +1190,7 @@ function buildKeychain(P){
   });
   // 碰到了照样画出来 (拖动时看得见), 但记成错误 → 不能导出
   var hits=keyOverlaps(placed, built), kerr=[];
+  var hitSet={}; hits.forEach(function(h){ hitSet[h[0]]=hitSet[h[1]]=1; });
   if(hits.length) kerr.push('有 '+hits.length+' 对挂件叠在一起了，拖开一点（至少留 0.4mm），或点「重新自动排版」。');
   // 每层一个部件: 把各名字该层的网格平移后拼进去 (互不相连的多个封闭壳, 仍然水密)
   var bySlot={}, order=[], W=-1e9, H=-1e9, X0=1e9, Y0=1e9, Z=0;
@@ -1198,15 +1204,16 @@ function buildKeychain(P){
     });
   });
   order.sort(function(a,b){ return a-b; });
+  // 按锚点放到打印板上之后, 每个挂件离板中心的距离
+  var far=Math.max(anchor[0]-X0, W-anchor[0], anchor[1]-Y0, H-anchor[1]);
+  if(far>BED_HARD/2) kerr.push('有挂件拖出了打印板可用范围（'+BED_HARD+'mm），拖回来一点。');
+  else if(far>BED_WARN/2) warn.push('有挂件离打印板中心超过 '+(BED_WARN/2)+'mm，贴近 A1 幅面边界，务必在 Bambu Studio 里确认摆放未压边。');
   W-=X0; H-=Y0;
-  var fw=+W.toFixed(1), fh=+H.toFixed(1);
-  if(W>BED_HARD||H>BED_HARD) kerr.push('外形 '+fw+'×'+fh+'mm 超过打印床可用范围 '+BED_HARD+'mm，无法切片。');
-  else if(W>BED_WARN||H>BED_WARN) warn.push('外形 '+fw+'×'+fh+'mm 超过 '+BED_WARN+'mm 保守上限：贴近 A1 幅面边界，务必在 Bambu Studio 里确认摆放未压边。');
   var pieces=0; built.forEach(function(b){ pieces=Math.max(pieces, b.info.pieces); });
   return {parts:order.map(function(s){ return bySlot[s]; }), warnings:warn, errors:kerr,
-          info:{w:W, h:H, z:Z, layers:built[0].info.layers, pieces:pieces, count:placed.length, names:names.length, moved:moved, area:A, overlap:hits.length,
-                items:placed.map(function(pl){ var b=built[pl.b].info; return {x:pl.x, y:pl.y, w:b.w, h:b.h}; })},
-          size:[W,H,Z], slotColors:built[0].slotColors};
+          info:{w:W, h:H, z:Z, layers:built[0].info.layers, pieces:pieces, count:placed.length, names:names.length, moved:moved, area:A, overlap:hits.length, hitSet:hitSet,
+                items:placed.map(function(pl){ var b=built[pl.b].info; return {x:pl.x, y:pl.y, w:b.w, h:b.h, z:b.z, outline:b.outline}; })},
+          size:[W,H,Z], slotColors:built[0].slotColors, anchor:anchor};
 }
 var KC_CACHE=null;
 /* 两两检查挂件底板轮廓是否相碰 (先比外框, 外框相交再用 Clipper 求真实交集); 返回相碰的序号对 */
@@ -1752,15 +1759,15 @@ function projectSettings(colors){
 }
 
 /* 把各部件挪到床上: 整体 XY 居中于床心, Z 从 0 起 */
-function placeOnBed(parts){
+function placeOnBed(parts, anchor){
   var mn=[1e9,1e9,1e9], mx=[-1e9,-1e9,-1e9];
   for(var i=0;i<parts.length;i++){
     var bb=parts[i].mesh.bbox(); if(!bb) continue;
     for(var k=0;k<3;k++){ if(bb.min[k]<mn[k])mn[k]=bb.min[k]; if(bb.max[k]>mx[k])mx[k]=bb.max[k]; }
   }
   if(mn[0]>1e8) return [0,0,0];
-  var dx = BED/2 - (mn[0]+mx[0])/2;
-  var dy = BED/2 - (mn[1]+mx[1])/2;
+  var dx = BED/2 - (anchor? anchor[0] : (mn[0]+mx[0])/2);     // 批量挂件按固定锚点放, 和预览一致
+  var dy = BED/2 - (anchor? anchor[1] : (mn[1]+mx[1])/2);
   var dz = -mn[2];
   for(var j=0;j<parts.length;j++) parts[j].mesh.translate(dx,dy,dz);
   return [dx,dy,dz];
@@ -1769,7 +1776,7 @@ function placeOnBed(parts){
 /* 返回 Promise<{blob, base64, stats}> ; type: 'blob' | 'base64' */
 function write3MF(model, objName, type){
   var parts = model.parts.filter(function(p){ return p.mesh.nt()>0; });
-  placeOnBed(parts);
+  placeOnBed(parts, model.anchor);
   var nF=2, i;
   for(i=0;i<parts.length;i++) nF=Math.max(nF, parts[i].slot);
   var colors=['#FFFFFF','#000000'];
@@ -1885,6 +1892,9 @@ function meshToGeom(m){
   return g;
 }
 function showModel(model){
+  showModel0(model); if(V.afterModel) V.afterModel();
+}
+function showModel0(model){
   while(V.group.children.length){
     var c=V.group.children.pop();
     if(c.geometry)c.geometry.dispose(); if(c.material)c.material.dispose();
@@ -1903,7 +1913,8 @@ function showModel(model){
   }
   if(any){
     var ctr=all.getCenter(new THREE.Vector3());
-    if(!V.holdPos) V.group.position.set(-ctr.x,-ctr.y,-all.min.z);   // 拖动挂件时先不重新居中, 松手再居中
+    if(model.anchor) V.group.position.set(-model.anchor[0],-model.anchor[1],-all.min.z);   // 批量挂件: 固定锚点, 拖一个其它不动
+    else V.group.position.set(-ctr.x,-ctr.y,-all.min.z);
     if(!V.framed){
       var sz=all.getSize(new THREE.Vector3());
       V.sph.r=Math.max(90, Math.hypot(sz.x,sz.y)*1.55);
@@ -2487,6 +2498,43 @@ function doSplit(){
    松手时如果和别的挂件碰到 (或出了排版区域被夹回去后仍相碰), 退回原位。 */
 function initKeyDrag(){
   var cv=$('cv'), ray=new THREE.Raycaster(), ndc=new THREE.Vector2(), D=null, raf=0;
+  /* 选中反馈: 挂件底下一圈半透明光晕 + 顶面描边, 跟着挂件走; 叠到别的挂件上变红 */
+  var SG=new THREE.Group(); V.scene.add(SG); var selI=-1, selKind='';
+  function clearSel(){
+    while(SG.children.length){ var c=SG.children.pop(); c.geometry.dispose(); c.material.dispose(); }
+    selI=-1; selKind='';
+  }
+  function cssCol(v){ return new THREE.Color(getComputedStyle(document.documentElement).getPropertyValue(v).trim()||'#4ea1ff').convertSRGBToLinear(); }
+  function showSel(i, kind){            // kind: 'hover' | 'drag'
+    var it=items(); if(!it || !it[i]){ clearSel(); return; }
+    var q=it[i], bad=kind==='drag' && UI.model.info.hitSet && UI.model.info.hitSet[i];
+    var k2=kind+(bad?'!':'');
+    if(selI!==i || selKind!==k2){
+      clearSel(); selI=i; selKind=k2;
+      var col=cssCol(bad?'--err':'--acc'), drag=kind==='drag';
+      function addRegion(rings, z, op){
+        groupRings(rings).forEach(function(g){
+          var sh=new THREE.Shape(g.outer.map(function(p){ return new THREE.Vector2(p[0],p[1]); }));
+          g.holes.forEach(function(h){ sh.holes.push(new THREE.Path(h.map(function(p){ return new THREE.Vector2(p[0],p[1]); }))); });
+          var m=new THREE.Mesh(new THREE.ShapeGeometry(sh), new THREE.MeshBasicMaterial({color:col, transparent:true, opacity:op, depthWrite:false, side:THREE.DoubleSide}));
+          m.position.z=z; m.renderOrder=3; SG.add(m);
+        });
+      }
+      // 外圈一道发光描边 (挂件轮廓外 0.8~2.4mm 的环带, 放在顶面高度, 俯视时一圈亮边) + 地面上一片投影
+      if(bad){   // 叠到别的挂件上: 白+红双色环, 挂件本身是什么颜色都看得出来
+        var c0=col; col=new THREE.Color(0xffffff);
+        addRegion(clDiff(clOffset(q.outline,2.2), clOffset(q.outline,0.6)), q.z+0.05, 1);
+        col=c0; addRegion(clDiff(clOffset(q.outline,4.6), clOffset(q.outline,2.2)), q.z+0.05, 1);
+      } else {
+        var ring=clDiff(clOffset(q.outline, drag?2.6:1.8), clOffset(q.outline, 0.8));
+        addRegion(ring, q.z+0.05, drag?0.95:0.55);
+      }
+      if(drag) addRegion(clOffset(q.outline, 4), 0.05, 0.25);
+    }
+    SG.position.set(V.group.position.x+q.x, V.group.position.y+q.y, V.group.position.z);
+  }
+  function ringArea(r){ var a=0; for(var k=0,n=r.length;k<n;k++){ var p=r[k],t=r[(k+1)%n]; a+=p[0]*t[1]-t[0]*p[1]; } return a/2; }
+  V.afterModel=function(){ if(D) showSel(D.i,'drag'); else if(selI>=0) clearSel(); };
   function setRay(e){
     var r=cv.getBoundingClientRect();
     ndc.set((e.clientX-r.left)/r.width*2-1, -(e.clientY-r.top)/r.height*2+1);
@@ -2516,11 +2564,17 @@ function initKeyDrag(){
     var q=items()[h.i];
     UI.keyPos=UI.keyPos||{};
     D={i:h.i, z:h.z, ox:h.gx-q.x, oy:h.gy-q.y, start:UI.keyPos[h.i]? {x:UI.keyPos[h.i].x,y:UI.keyPos[h.i].y} : null, sx:q.x, sy:q.y, moved:false};
-    cv.setPointerCapture(e.pointerId); cv.style.cursor='grabbing'; V.holdPos=true;
+    cv.setPointerCapture(e.pointerId); cv.style.cursor='grabbing'; showSel(h.i,'drag');
     return true;
   };
   cv.addEventListener('pointermove',function(e){
-    if(!D){ if(!e.buttons) cv.style.cursor = (items() && pick(e))? 'grab' : ''; return; }
+    if(!D){
+      if(e.buttons) return;
+      var h=items() && pick(e);
+      cv.style.cursor = h? 'grab' : '';
+      if(h) showSel(h.i,'hover'); else if(selI>=0) clearSel();
+      return;
+    }
     var p=planePt(e, D.z); if(!p) return;
     var nx=p.x-D.ox, ny=p.y-D.oy;
     if(!D.moved && Math.hypot(nx-D.sx, ny-D.sy)<0.3) return;
@@ -2531,7 +2585,7 @@ function initKeyDrag(){
     if(!D) return;
     try{ cv.releasePointerCapture(e.pointerId); }catch(_){}
     if(raf){ cancelAnimationFrame(raf); raf=0; }
-    var d=D; D=null; cv.style.cursor=''; V.holdPos=false;
+    var d=D; D=null; cv.style.cursor=''; clearSel();
     if(!d.moved){ rebuild(); return; }
     rebuild();
     if(UI.model && UI.model.info && UI.model.info.overlap){   // 叠在一起了 → 退回原位
@@ -2541,6 +2595,7 @@ function initKeyDrag(){
     saveStateSoon();
   }
   cv.addEventListener('pointerup',end); cv.addEventListener('pointercancel',end);
+  cv.addEventListener('pointerleave',function(){ if(!D && selI>=0){ clearSel(); cv.style.cursor=''; } });
 }
 /* ================================================ 事件绑定 & 启动 */
 function switchTab(t){
@@ -2817,6 +2872,8 @@ var I18N_RULES=[
   [/启用第 (\d+) 层/g,'Enable layer $1'],
   [/批量 (\d+) 个（(\d+) 个名字，手动摆放 (\d+) 个） · /g,'Batch of $1 ($2 names, $3 placed by hand) · '],
   [/批量 (\d+) 个（(\d+) 个名字） · /g,'Batch of $1 ($2 names) · '],
+  [/有挂件拖出了打印板可用范围（(\d+)mm），拖回来一点。/g,'A keychain is outside the usable bed area ($1mm). Drag it back in.'],
+  [/有挂件离打印板中心超过 ([\d.]+)mm，贴近 A1 幅面边界，务必在 Bambu Studio 里确认摆放未压边。/g,'A keychain is more than $1mm from the bed centre, close to the A1 edge. Check placement in Bambu Studio.'],
   [/有 (\d+) 对挂件叠在一起了，拖开一点（至少留 0.4mm），或点「重新自动排版」。/g,'$1 pair(s) of keychains overlap. Drag them apart (at least 0.4mm) or click “Re-run auto layout”.'],
   [/有名字比排版区域还宽，排不进去。可以加大排版区域或缩小字号。/g,'A name is wider than the layout area and can’t be placed. Enlarge the area or reduce the font size.'],
   [/排版区域放不下，有 (\d+) 个没排上。可以加大排版区域、缩小字号或减少份数。/g,'$1 didn’t fit in the layout area. Enlarge the area, reduce the font size or lower the copies.'],
